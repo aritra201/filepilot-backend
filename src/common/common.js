@@ -1,0 +1,38 @@
+const AUTH_PROVIDER = {
+  LOCAL: 'local',
+  GOOGLE: 'google',
+  BOTH: 'both',
+};
+
+const OTP_PURPOSE = {
+  SIGNUP: 'signup',
+  RESET_PASSWORD: 'reset_password',
+};
+
+const REGISTRATION_OTP_EXPIRY_MINUTES = 10;
+const REGISTRATION_OTP_MAX_ATTEMPTS = 5;
+const PASSWORD_RESET_TOKEN_EXPIRY_HOURS = 1;
+
+const MNT_ROOT = '/mnt';
+const DEFAULT_SSH_PORT = 22;
+const SSH_CONNECT_TIMEOUT_MS = 20000;
+
+const FILE_CATEGORIES = {
+  VIDEO: 'video',
+  AUDIO: 'audio',
+  IMAGE: 'image',
+  DOCS: 'docs',
+  OTHER: 'other',
+};
+
+module.exports = {
+  AUTH_PROVIDER,
+  OTP_PURPOSE,
+  REGISTRATION_OTP_EXPIRY_MINUTES,
+  REGISTRATION_OTP_MAX_ATTEMPTS,
+  PASSWORD_RESET_TOKEN_EXPIRY_HOURS,
+  MNT_ROOT,
+  DEFAULT_SSH_PORT,
+  SSH_CONNECT_TIMEOUT_MS,
+  FILE_CATEGORIES,
+};

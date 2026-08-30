@@ -1,0 +1,371 @@
+const path = require('path');
+const mime = require('mime-types');
+const archiver = require('archiver');
+const { MNT_ROOT } = require('../../common/common');
+const sshService = require('../ssh/ssh.service');
+const {
+  normalizeAndValidatePath,
+  createAppError,
+  joinRemotePath,
+  basename,
+  dirname,
+} = require('../../utils/pathValidator');
+const {
+  listDirectory,
+  statEntry,
+  deleteRecursive,
+  copyEntry,
+  moveEntry,
+  getMountPointFromPath,
+  isSftpDirectory,
+} = require('../../utils/sftpHelpers');
+const uploadProgress = require('../../services/uploadProgress.service');
+
+function writeBufferToSftp(sftp, destPath, buffer, onChunkWritten) {
+  const CHUNK_SIZE = 64 * 1024;
+
+  return new Promise((resolve, reject) => {
+    const writeStream = sftp.createWriteStream(destPath);
+    let offset = 0;
+    let settled = false;
+
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve();
+    };
+
+    writeStream.on('error', finish);
+
+    const pump = () => {
+      try {
+        while (offset < buffer.length) {
+          const end = Math.min(offset + CHUNK_SIZE, buffer.length);
+          const chunk = buffer.subarray(offset, end);
+          const canContinue = writeStream.write(chunk);
+          offset = end;
+          if (onChunkWritten) onChunkWritten(offset);
+          if (!canContinue) {
+            writeStream.once('drain', pump);
+            return;
+          }
+        }
+        writeStream.end(() => finish());
+      } catch (err) {
+        finish(err);
+      }
+    };
+
+    pump();
+  });
+}
+
+function getSftp(userId, savedServerId) {
+  return sshService.getConnection(userId, savedServerId).sftp;
+}
+
+async function listFiles(userId, savedServerId, rawPath) {
+  const path = normalizeAndValidatePath(rawPath || MNT_ROOT);
+  const sftp = getSftp(userId, savedServerId);
+  const isRoot = path === MNT_ROOT;
+
+  const entries = await listDirectory(sftp, path, { isRootListing: isRoot });
+
+  return {
+    path,
+    isRoot,
+    entries,
+  };
+}
+
+async function mkdir(userId, savedServerId, rawPath) {
+  const path = normalizeAndValidatePath(rawPath);
+  if (path === MNT_ROOT) {
+    throw createAppError('Cannot create folder at /mnt root', 400);
+  }
+  const sftp = getSftp(userId, savedServerId);
+  await sftp.mkdir(path, true);
+  return { path, created: true };
+}
+
+async function rename(userId, savedServerId, rawPath, newName) {
+  const path = normalizeAndValidatePath(rawPath);
+  if (path === MNT_ROOT) {
+    throw createAppError('Cannot rename /mnt root', 400);
+  }
+
+  const safeName = String(newName).trim();
+  if (!safeName || safeName.includes('/') || safeName.includes('..')) {
+    throw createAppError('Invalid new name', 400);
+  }
+
+  const parent = dirname(path);
+  const destPath = joinRemotePath(parent, safeName);
+  normalizeAndValidatePath(destPath);
+
+  const sftp = getSftp(userId, savedServerId);
+  await sftp.rename(path, destPath);
+
+  return { oldPath: path, newPath: destPath };
+}
+
+async function remove(userId, savedServerId, rawPath) {
+  const path = normalizeAndValidatePath(rawPath);
+  if (path === MNT_ROOT) {
+    throw createAppError('Cannot delete /mnt root', 400);
+  }
+
+  const sftp = getSftp(userId, savedServerId);
+  await deleteRecursive(sftp, path);
+  return { path, deleted: true };
+}
+
+async function copy(userId, savedServerId, rawSrc, rawDest) {
+  const srcPath = normalizeAndValidatePath(rawSrc);
+  const destPath = normalizeAndValidatePath(rawDest);
+  const sftp = getSftp(userId, savedServerId);
+  await copyEntry(sftp, srcPath, destPath);
+  return { srcPath, destPath, copied: true };
+}
+
+async function move(userId, savedServerId, rawSrc, rawDest) {
+  const srcPath = normalizeAndValidatePath(rawSrc);
+  const destPath = normalizeAndValidatePath(rawDest);
+  const sftp = getSftp(userId, savedServerId);
+  await moveEntry(sftp, srcPath, destPath);
+  return { srcPath, destPath, moved: true };
+}
+
+async function getInfo(userId, savedServerId, rawPath) {
+  const path = normalizeAndValidatePath(rawPath);
+  const sftp = getSftp(userId, savedServerId);
+  const info = await statEntry(sftp, path);
+  return info;
+}
+
+async function checkAvailableSpace(userId, savedServerId, targetPath, requiredBytes) {
+  const mountPoint = getMountPointFromPath(targetPath);
+  const validatedMount = normalizeAndValidatePath(mountPoint);
+  const df = await sshService.execDf(userId, savedServerId, validatedMount);
+
+  if (!df) {
+    throw createAppError('Could not read disk space for target device', 500);
+  }
+
+  const freeBytes = BigInt(df.free_bytes);
+  const required = BigInt(requiredBytes || 0);
+
+  if (freeBytes < required) {
+    const err = createAppError('Insufficient storage on target device', 413, 'INSUFFICIENT_STORAGE');
+    err.freeBytes = df.free_bytes;
+    err.requiredBytes = String(required);
+    throw err;
+  }
+
+  return df;
+}
+
+async function remoteFileExists(sftp, filePath) {
+  try {
+    const stat = await sftp.stat(filePath);
+    return !isSftpDirectory(stat);
+  } catch {
+    return false;
+  }
+}
+
+async function resolveUniqueUploadFilename(sftp, dirPath, originalName) {
+  const ext = path.extname(originalName);
+  const base = path.basename(originalName, ext);
+  let candidate = originalName;
+  let counter = 0;
+
+  while (await remoteFileExists(sftp, joinRemotePath(dirPath, candidate))) {
+    counter += 1;
+    candidate = `${base}(${counter})${ext}`;
+  }
+
+  return candidate;
+}
+
+async function uploadFiles(userId, savedServerId, targetDir, files, totalSize, uploadId = null) {
+  const dirPath = normalizeAndValidatePath(targetDir);
+  if (dirPath === MNT_ROOT) {
+    throw createAppError('Cannot upload directly to /mnt root', 400);
+  }
+
+  const uploadBytes = totalSize ?? files.reduce((sum, f) => sum + (f.size || 0), 0);
+  await checkAvailableSpace(userId, savedServerId, dirPath, uploadBytes);
+
+  if (uploadId) {
+    uploadProgress.init(uploadId, userId, uploadBytes);
+  }
+
+  const sftp = getSftp(userId, savedServerId);
+  const results = [];
+
+  try {
+    for (const file of files) {
+      const savedName = await resolveUniqueUploadFilename(sftp, dirPath, file.originalname);
+      const destPath = joinRemotePath(dirPath, savedName);
+      normalizeAndValidatePath(destPath);
+
+      await writeBufferToSftp(sftp, destPath, file.buffer, (fileWritten) => {
+        const cumulative = results.reduce((sum, r) => sum + r.size, 0) + fileWritten;
+        if (uploadId) uploadProgress.update(uploadId, cumulative);
+      });
+
+      results.push({
+        name: savedName,
+        path: destPath,
+        size: file.size,
+        originalName: file.originalname,
+      });
+      if (uploadId) {
+        const cumulative = results.reduce((sum, r) => sum + r.size, 0);
+        uploadProgress.update(uploadId, cumulative);
+      }
+    }
+
+    if (uploadId) uploadProgress.complete(uploadId);
+    return { uploaded: results };
+  } catch (err) {
+    if (uploadId) uploadProgress.fail(uploadId);
+    throw err;
+  }
+}
+
+function pipeSftpReadStream(sftp, filePath, res, options = {}) {
+  const {
+    contentType = 'application/octet-stream',
+    disposition = 'inline',
+    rangeHeader = null,
+    fileSize = null,
+  } = options;
+
+  return new Promise(async (resolve, reject) => {
+    try {
+      let start = 0;
+      let end = fileSize != null ? fileSize - 1 : null;
+
+      if (rangeHeader && fileSize != null) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+        if (match) {
+          start = match[1] ? parseInt(match[1], 10) : 0;
+          end = match[2] ? parseInt(match[2], 10) : fileSize - 1;
+          if (start >= fileSize || end >= fileSize) {
+            res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
+            resolve();
+            return;
+          }
+          res.status(206);
+          res.set('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+          res.set('Accept-Ranges', 'bytes');
+          res.set('Content-Length', String(end - start + 1));
+        }
+      } else if (fileSize != null) {
+        res.set('Content-Length', String(fileSize));
+        res.set('Accept-Ranges', 'bytes');
+      }
+
+      res.set('Content-Type', contentType);
+      res.set('Content-Disposition', `${disposition}; filename="${basename(filePath)}"`);
+
+      const rangeOpts =
+        rangeHeader && fileSize != null ? { start, end: end ?? fileSize - 1 } : undefined;
+      const readStream = sftp.createReadStream(filePath, rangeOpts);
+      readStream.on('error', reject);
+      readStream.on('end', resolve);
+      readStream.pipe(res);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+async function downloadFile(userId, savedServerId, rawPath, res, rangeHeader = null) {
+  const path = normalizeAndValidatePath(rawPath);
+  const sftp = getSftp(userId, savedServerId);
+  const stat = await sftp.stat(path);
+
+  if (isSftpDirectory(stat)) {
+    return downloadFolderAsZip(userId, savedServerId, path, res);
+  }
+
+  const contentType = mime.lookup(path) || 'application/octet-stream';
+  await pipeSftpReadStream(sftp, path, res, {
+    contentType,
+    disposition: 'attachment',
+    rangeHeader,
+    fileSize: stat.size,
+  });
+}
+
+async function streamFile(userId, savedServerId, rawPath, res, rangeHeader = null) {
+  const filePath = normalizeAndValidatePath(rawPath);
+  const sftp = getSftp(userId, savedServerId);
+  const stat = await sftp.stat(filePath);
+
+  if (isSftpDirectory(stat)) {
+    throw createAppError('Cannot stream a directory', 400);
+  }
+
+  const contentType =
+    path.extname(filePath).toLowerCase() === '.pdf'
+      ? 'application/pdf'
+      : mime.lookup(filePath) || 'application/octet-stream';
+  await pipeSftpReadStream(sftp, filePath, res, {
+    contentType,
+    disposition: 'inline',
+    rangeHeader,
+    fileSize: stat.size,
+  });
+}
+
+async function downloadFolderAsZip(userId, savedServerId, folderPath, res) {
+  const sftp = getSftp(userId, savedServerId);
+  const folderName = basename(folderPath) || 'folder';
+
+  res.set('Content-Type', 'application/zip');
+  res.set('Content-Disposition', `attachment; filename="${folderName}.zip"`);
+
+  const archive = archiver('zip', { zlib: { level: 5 } });
+  archive.on('error', (err) => {
+    throw err;
+  });
+  archive.pipe(res);
+
+  async function appendDir(currentPath, zipPrefix) {
+    const items = await sftp.list(currentPath);
+    for (const item of items) {
+      if (item.name === '.' || item.name === '..') continue;
+      const fullPath = joinRemotePath(currentPath, item.name);
+      const archivePath = zipPrefix ? `${zipPrefix}/${item.name}` : item.name;
+      const isDir = item.type === 'd' || item.type === 'dir';
+
+      if (isDir) {
+        await appendDir(fullPath, archivePath);
+      } else {
+        const readStream = sftp.createReadStream(fullPath);
+        archive.append(readStream, { name: archivePath });
+      }
+    }
+  }
+
+  await appendDir(folderPath, '');
+  await archive.finalize();
+}
+
+module.exports = {
+  listFiles,
+  mkdir,
+  rename,
+  remove,
+  copy,
+  move,
+  getInfo,
+  uploadFiles,
+  downloadFile,
+  streamFile,
+};
