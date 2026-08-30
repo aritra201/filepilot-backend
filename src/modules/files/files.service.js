@@ -357,6 +357,123 @@ async function downloadFolderAsZip(userId, savedServerId, folderPath, res) {
   await archive.finalize();
 }
 
+function stagingDirFor(dirPath) {
+  return joinRemotePath(dirPath, '.filepilot-uploads');
+}
+
+function partialPathFor(stagingDir, uploadId) {
+  return joinRemotePath(stagingDir, `${uploadId}.part`);
+}
+
+async function getRemoteFileSize(sftp, filePath) {
+  try {
+    const stat = await sftp.stat(filePath);
+    if (isSftpDirectory(stat)) return null;
+    return stat.size ?? 0;
+  } catch {
+    return null;
+  }
+}
+
+async function appendBufferToSftp(sftp, destPath, buffer, flags = 'a') {
+  return new Promise((resolve, reject) => {
+    const writeStream = sftp.createWriteStream(destPath, { flags });
+    writeStream.on('error', reject);
+    writeStream.on('close', resolve);
+    writeStream.end(buffer);
+  });
+}
+
+async function uploadChunk(
+  userId,
+  savedServerId,
+  targetDir,
+  { uploadId, fileName, totalSize, offset, chunkBuffer }
+) {
+  const dirPath = normalizeAndValidatePath(targetDir);
+  if (dirPath === MNT_ROOT) {
+    throw createAppError('Cannot upload directly to /mnt root', 400);
+  }
+
+  const total = Number(totalSize);
+  const startOffset = Number(offset);
+  const chunkLen = chunkBuffer?.length || 0;
+
+  if (!uploadId || !fileName || !Number.isFinite(total) || total < 1) {
+    throw createAppError('Invalid upload chunk metadata', 400);
+  }
+  if (startOffset + chunkLen > total) {
+    throw createAppError('Chunk exceeds declared file size', 400);
+  }
+
+  const sftp = getSftp(userId, savedServerId);
+  const stagingDir = stagingDirFor(dirPath);
+  await sftp.mkdir(stagingDir, true);
+  const partialPath = partialPathFor(stagingDir, uploadId);
+  normalizeAndValidatePath(partialPath);
+
+  const existingSize = (await getRemoteFileSize(sftp, partialPath)) ?? 0;
+  if (startOffset !== existingSize) {
+    const err = createAppError(
+      `Resume offset mismatch (expected ${existingSize}, got ${startOffset})`,
+      409,
+      'OFFSET_MISMATCH'
+    );
+    err.expectedOffset = existingSize;
+    throw err;
+  }
+
+  if (startOffset === 0) {
+    await checkAvailableSpace(userId, savedServerId, dirPath, total);
+    uploadProgress.init(uploadId, userId, total);
+  } else if (!uploadProgress.get(uploadId, userId)) {
+    uploadProgress.init(uploadId, userId, total);
+  }
+
+  const flags = startOffset === 0 && existingSize === 0 ? 'w' : 'a';
+  await appendBufferToSftp(sftp, partialPath, chunkBuffer, flags);
+
+  const written = startOffset + chunkLen;
+  uploadProgress.update(uploadId, written);
+
+  const isComplete = written >= total;
+  if (!isComplete) {
+    return { uploadId, received: written, total, complete: false };
+  }
+
+  const savedName = await resolveUniqueUploadFilename(sftp, dirPath, fileName);
+  const destPath = joinRemotePath(dirPath, savedName);
+  normalizeAndValidatePath(destPath);
+  await sftp.rename(partialPath, destPath);
+  uploadProgress.complete(uploadId);
+
+  return {
+    uploadId,
+    complete: true,
+    uploaded: {
+      name: savedName,
+      path: destPath,
+      size: total,
+      originalName: fileName,
+    },
+  };
+}
+
+async function getChunkUploadStatus(userId, savedServerId, targetDir, uploadId) {
+  const dirPath = normalizeAndValidatePath(targetDir);
+  if (dirPath === MNT_ROOT) {
+    throw createAppError('Cannot upload directly to /mnt root', 400);
+  }
+
+  const sftp = getSftp(userId, savedServerId);
+  const stagingDir = stagingDirFor(dirPath);
+  const partialPath = partialPathFor(stagingDir, uploadId);
+  normalizeAndValidatePath(partialPath);
+
+  const received = (await getRemoteFileSize(sftp, partialPath)) ?? 0;
+  return { uploadId, received };
+}
+
 module.exports = {
   listFiles,
   mkdir,
@@ -366,6 +483,8 @@ module.exports = {
   move,
   getInfo,
   uploadFiles,
+  uploadChunk,
+  getChunkUploadStatus,
   downloadFile,
   streamFile,
 };

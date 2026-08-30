@@ -26,6 +26,7 @@ function handleError(res, err, fallback) {
       success: false,
       message: err.message,
       code: err.code || 'NOT_CONNECTED',
+      expectedOffset: err.expectedOffset,
     });
   }
   return error.internal(res, fallback, err);
@@ -145,6 +146,49 @@ const upload = async (req, res) => {
   }
 };
 
+const uploadChunk = async (req, res) => {
+  try {
+    if (!req.file?.buffer) {
+      return error.badRequest(res, 'No chunk uploaded');
+    }
+
+    const totalSize = parseInt(req.body.totalSize, 10);
+    const offset = parseInt(req.body.offset, 10);
+
+    const data = await filesService.uploadChunk(
+      req.user.userId,
+      req.savedServerId,
+      req.body.path,
+      {
+        uploadId: req.body.uploadId,
+        fileName: req.body.fileName,
+        totalSize,
+        offset,
+        chunkBuffer: req.file.buffer,
+      }
+    );
+
+    const message = data.complete ? 'Upload complete' : 'Chunk received';
+    return success.ok(res, message, data);
+  } catch (err) {
+    return handleError(res, err, 'Chunk upload failed');
+  }
+};
+
+const chunkUploadStatus = async (req, res) => {
+  try {
+    const data = await filesService.getChunkUploadStatus(
+      req.user.userId,
+      req.savedServerId,
+      req.query.path,
+      req.query.uploadId
+    );
+    return success.ok(res, 'Chunk upload status', data);
+  } catch (err) {
+    return handleError(res, err, 'Failed to get chunk upload status');
+  }
+};
+
 const uploadProgress = async (req, res) => {
   try {
     const uploadProgressService = require('../../services/uploadProgress.service');
@@ -205,6 +249,8 @@ module.exports = {
   move,
   info,
   upload,
+  uploadChunk,
+  chunkUploadStatus,
   uploadProgress,
   download,
   stream,

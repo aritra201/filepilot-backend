@@ -36,6 +36,19 @@ const uploadProgressParam = [
   param('uploadId').isUUID().withMessage('Invalid upload id'),
 ];
 
+const uploadChunkMeta = [
+  body('path').trim().notEmpty().withMessage('Target path is required'),
+  body('uploadId').isUUID().withMessage('Invalid upload id'),
+  body('fileName').trim().notEmpty().withMessage('fileName is required'),
+  body('totalSize').isInt({ min: 1 }).withMessage('totalSize must be a positive integer'),
+  body('offset').isInt({ min: 0 }).withMessage('offset must be a non-negative integer'),
+];
+
+const chunkUploadStatusQuery = [
+  query('path').trim().notEmpty().withMessage('Path query parameter is required'),
+  query('uploadId').isUUID().withMessage('Invalid upload id'),
+];
+
 module.exports = {
   serverIdParam,
   pathQueryRequired,
@@ -44,5 +57,7 @@ module.exports = {
   renameBody,
   copyMoveBody,
   uploadMeta,
+  uploadChunkMeta,
+  chunkUploadStatusQuery,
   uploadProgressParam,
 };

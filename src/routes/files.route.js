@@ -57,6 +57,21 @@ router.post(
   fileController.upload
 );
 
+router.post(
+  '/upload-chunk',
+  fileController.multerUpload.single('chunk'),
+  filesDto.uploadChunkMeta,
+  validateRequest,
+  fileController.uploadChunk
+);
+
+router.get(
+  '/upload-chunk/status',
+  filesDto.chunkUploadStatusQuery,
+  validateRequest,
+  fileController.chunkUploadStatus
+);
+
 router.get(
   '/download',
   filesDto.pathQueryRequired,
