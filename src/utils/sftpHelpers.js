@@ -108,6 +108,11 @@ function getMountPointFromPath(filePath) {
   return `/${parts[0]}/${parts[1]}`;
 }
 
+function isMountDevicePath(filePath) {
+  if (filePath === MNT_ROOT) return false;
+  return filePath === getMountPointFromPath(filePath);
+}
+
 function inferMimeCategory(filename) {
   const ext = path.extname(filename).toLowerCase();
   const video = new Set(['.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.m4v']);
@@ -135,5 +140,6 @@ module.exports = {
   moveEntry,
   streamCopyFile,
   getMountPointFromPath,
+  isMountDevicePath,
   inferMimeCategory,
 };

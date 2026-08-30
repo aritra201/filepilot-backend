@@ -17,6 +17,7 @@ const {
   copyEntry,
   moveEntry,
   getMountPointFromPath,
+  isMountDevicePath,
   isSftpDirectory,
 } = require('../../utils/sftpHelpers');
 const uploadProgress = require('../../services/uploadProgress.service');
@@ -141,6 +142,14 @@ async function getInfo(userId, savedServerId, rawPath) {
   const path = normalizeAndValidatePath(rawPath);
   const sftp = getSftp(userId, savedServerId);
   const info = await statEntry(sftp, path);
+
+  if (info.type === 'directory' && isMountDevicePath(path)) {
+    const df = await sshService.execDf(userId, savedServerId, path);
+    if (df) {
+      info.storage = df;
+    }
+  }
+
   return info;
 }
 
