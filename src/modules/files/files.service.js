@@ -290,8 +290,9 @@ function parseByteRange(rangeHeader, fileSize) {
 }
 
 function streamContentDisposition(filePath, disposition = 'inline') {
-  const name = basename(filePath).replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '');
-  const encoded = encodeURIComponent(basename(filePath));
+  const raw = basename(filePath);
+  const name = raw.replace(/["\\[\]]/g, '_').replace(/[^\x20-\x7E]/g, '_') || 'video';
+  const encoded = encodeURIComponent(raw);
   return `${disposition}; filename="${name}"; filename*=UTF-8''${encoded}`;
 }
 
@@ -301,6 +302,7 @@ function pipeSftpReadStream(sftp, filePath, res, options = {}) {
     disposition = 'inline',
     rangeHeader = null,
     fileSize = null,
+    omitDisposition = false,
   } = options;
 
   return new Promise(async (resolve, reject) => {
@@ -334,7 +336,9 @@ function pipeSftpReadStream(sftp, filePath, res, options = {}) {
       }
 
       res.set('Content-Type', contentType);
-      res.set('Content-Disposition', streamContentDisposition(filePath, disposition));
+      if (!omitDisposition) {
+        res.set('Content-Disposition', streamContentDisposition(filePath, disposition));
+      }
 
       const rangeOpts = useRange ? { start, end: end ?? size - 1 } : undefined;
       const readStream = sftp.createReadStream(filePath, rangeOpts);
@@ -374,17 +378,25 @@ async function streamFile(userId, savedServerId, rawPath, res, rangeHeader = nul
     throw createAppError('Cannot stream a directory', 400);
   }
 
+  const ext = path.extname(filePath).toLowerCase();
   const contentType =
-    path.extname(filePath).toLowerCase() === '.pdf'
+    ext === '.pdf'
       ? 'application/pdf'
-      : mime.lookup(filePath) || 'application/octet-stream';
-  const resolvedType =
-    path.extname(filePath).toLowerCase() === '.mp4' ? 'video/mp4' : contentType;
+      : ext === '.mp4' || ext === '.m4v'
+        ? 'video/mp4'
+        : ext === '.mov'
+          ? 'video/quicktime'
+          : ext === '.webm'
+            ? 'video/webm'
+            : mime.lookup(filePath) || 'application/octet-stream';
+  const isVideoStream = contentType.startsWith('video/');
+
   await pipeSftpReadStream(sftp, filePath, res, {
-    contentType: resolvedType,
+    contentType,
     disposition: 'inline',
     rangeHeader,
     fileSize: stat.size,
+    omitDisposition: isVideoStream,
   });
 }
 
