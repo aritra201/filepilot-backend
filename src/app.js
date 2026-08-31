@@ -45,7 +45,8 @@ function createApp() {
       origin: corsOrigins,
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'X-Upload-Id'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Upload-Id', 'Range'],
+      exposedHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length', 'Content-Type'],
     })
   );
   app.use(cookieParser());
