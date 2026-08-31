@@ -20,6 +20,8 @@ const {
   isMountDevicePath,
   isSftpDirectory,
 } = require('../../utils/sftpHelpers');
+const { isVideoPath, probeMp4, readSftpRange } = require('../../utils/mp4Probe');
+const { readSuffixRange } = require('../../utils/videoTailCache');
 const uploadProgress = require('../../services/uploadProgress.service');
 
 function writeBufferToSftp(sftp, destPath, buffer, onChunkWritten) {
@@ -147,6 +149,14 @@ async function getInfo(userId, savedServerId, rawPath) {
     const df = await sshService.execDf(userId, savedServerId, path);
     if (df) {
       info.storage = df;
+    }
+  }
+
+  if (info.type === 'file' && isVideoPath(path)) {
+    try {
+      info.videoProbe = await probeMp4(sftp, path, info.size);
+    } catch {
+      /* probe is best-effort */
     }
   }
 
@@ -303,7 +313,11 @@ function pipeSftpReadStream(sftp, filePath, res, options = {}) {
     rangeHeader = null,
     fileSize = null,
     omitDisposition = false,
+    preferTailCache = false,
   } = options;
+
+  const RANGE_BUFFER_MAX = 4 * 1024 * 1024;
+  const TAIL_WINDOW = 2 * 1024 * 1024;
 
   return new Promise(async (resolve, reject) => {
     try {
@@ -338,6 +352,21 @@ function pipeSftpReadStream(sftp, filePath, res, options = {}) {
       res.set('Content-Type', contentType);
       if (!omitDisposition) {
         res.set('Content-Disposition', streamContentDisposition(filePath, disposition));
+      }
+
+      const chunkBytes = useRange ? end - start + 1 : 0;
+      const canBufferRange =
+        useRange && chunkBytes > 0 && chunkBytes <= RANGE_BUFFER_MAX && Number.isFinite(size);
+
+      if (canBufferRange) {
+        const useTail =
+          preferTailCache && start >= Math.max(0, size - TAIL_WINDOW);
+        const buffer = useTail
+          ? await readSuffixRange(sftp, filePath, size, start, end)
+          : await readSftpRange(sftp, filePath, start, end);
+        res.end(buffer);
+        resolve();
+        return;
       }
 
       const rangeOpts = useRange ? { start, end: end ?? size - 1 } : undefined;
@@ -397,6 +426,7 @@ async function streamFile(userId, savedServerId, rawPath, res, rangeHeader = nul
     rangeHeader,
     fileSize: stat.size,
     omitDisposition: isVideoStream,
+    preferTailCache: isVideoStream,
   });
 }
 
