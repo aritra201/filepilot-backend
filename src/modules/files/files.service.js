@@ -251,7 +251,7 @@ function parseByteRange(rangeHeader, fileSize) {
   const match = /^bytes=(.+)$/i.exec(String(rangeHeader).trim());
   if (!match) return null;
 
-  const spec = match[1].trim();
+  const spec = match[1].trim().split(',')[0].trim();
 
   // Suffix-byte-range-spec, e.g. bytes=-524288 (mobile Safari/Chrome use this for MP4 metadata)
   if (spec.startsWith('-')) {
@@ -289,6 +289,12 @@ function parseByteRange(rangeHeader, fileSize) {
   return { start, end };
 }
 
+function streamContentDisposition(filePath, disposition = 'inline') {
+  const name = basename(filePath).replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '');
+  const encoded = encodeURIComponent(basename(filePath));
+  return `${disposition}; filename="${name}"; filename*=UTF-8''${encoded}`;
+}
+
 function pipeSftpReadStream(sftp, filePath, res, options = {}) {
   const {
     contentType = 'application/octet-stream',
@@ -299,36 +305,38 @@ function pipeSftpReadStream(sftp, filePath, res, options = {}) {
 
   return new Promise(async (resolve, reject) => {
     try {
-      if (fileSize != null) {
+      const size = fileSize != null ? Number(fileSize) : null;
+
+      if (size != null && Number.isFinite(size) && size > 0) {
         res.set('Accept-Ranges', 'bytes');
+        res.set('Cache-Control', 'no-store');
       }
 
       let start = 0;
-      let end = fileSize != null ? fileSize - 1 : null;
+      let end = size != null ? size - 1 : null;
+      let useRange = false;
 
-      if (rangeHeader && fileSize != null) {
-        const parsed = parseByteRange(rangeHeader, fileSize);
-        if (parsed?.invalid) {
-          res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
+      if (rangeHeader && size != null) {
+        const parsed = parseByteRange(rangeHeader, size);
+        if (!parsed || parsed.invalid) {
+          res.status(416).set('Content-Range', `bytes */${size}`).end();
           resolve();
           return;
         }
-        if (parsed) {
-          start = parsed.start;
-          end = parsed.end;
-          res.status(206);
-          res.set('Content-Range', `bytes ${start}-${end}/${fileSize}`);
-          res.set('Content-Length', String(end - start + 1));
-        }
-      } else if (fileSize != null) {
-        res.set('Content-Length', String(fileSize));
+        useRange = true;
+        start = parsed.start;
+        end = parsed.end;
+        res.status(206);
+        res.set('Content-Range', `bytes ${start}-${end}/${size}`);
+        res.set('Content-Length', String(end - start + 1));
+      } else if (size != null) {
+        res.set('Content-Length', String(size));
       }
 
       res.set('Content-Type', contentType);
-      res.set('Content-Disposition', `${disposition}; filename="${basename(filePath)}"`);
+      res.set('Content-Disposition', streamContentDisposition(filePath, disposition));
 
-      const rangeOpts =
-        rangeHeader && fileSize != null ? { start, end: end ?? fileSize - 1 } : undefined;
+      const rangeOpts = useRange ? { start, end: end ?? size - 1 } : undefined;
       const readStream = sftp.createReadStream(filePath, rangeOpts);
       readStream.on('error', reject);
       readStream.on('end', resolve);
