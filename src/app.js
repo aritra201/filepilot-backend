@@ -35,7 +35,10 @@ function createApp() {
   const corsOrigins =
     process.env.NODE_ENV === 'production'
       ? frontendUrl
-      : [frontendUrl, 'http://localhost:5173', 'http://localhost:5174'];
+      : [frontendUrl,
+        'https://file-pilot.aritra.online',
+        'http://localhost:5173',
+        'http://localhost:5174',];
 
   app.use(
     cors({
