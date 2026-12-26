@@ -42,6 +42,12 @@ module.exports = function (sequelize, DataTypes) {
         type: DataTypes.TEXT,
         allowNull: true,
       },
+      host_key_fingerprint: {
+        // Pinned SSH host key fingerprint (SHA256:...) confirmed by the
+        // user on first connection; null until first trusted connect.
+        type: DataTypes.STRING(255),
+        allowNull: true,
+      },
       last_connected_at: {
         type: DataTypes.DATE,
         allowNull: true,

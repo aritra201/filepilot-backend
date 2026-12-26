@@ -1,5 +1,4 @@
-const jwt = require('jsonwebtoken');
-const { authConfig } = require('../config/config');
+const { verifyAccessToken } = require('../utils/authHelper');
 const { error } = require('../utils/responseBuilder');
 const refreshTokenService = require('../services/refreshToken.service');
 
@@ -16,7 +15,7 @@ const authMiddleware = async (req, res, next) => {
       return error.unauthorized(res, 'Authentication required');
     }
 
-    const decoded = jwt.verify(token, authConfig.JWT_SECRET);
+    const decoded = verifyAccessToken(token);
     const hasSession = await refreshTokenService.hasActiveSession(decoded.userId);
 
     if (!hasSession) {

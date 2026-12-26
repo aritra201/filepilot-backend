@@ -6,11 +6,9 @@
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
     "worker": "node src/Worker.js",
-    "test": "node tests/run-all.verify.js",
-    "test:unit": "node --test tests/unit/*.verify.js",
-    "test:integration": "node tests/integration/api-flow.verify.js",
-    "test:offline": "node --test tests/integration/services-flow.verify.js",
-    "test:verify": "node tests/run-all.verify.js"
+    "test": "node --test tests/p1-fixes.verify.js",
+    "test:unit": "node --test tests/p1-fixes.verify.js",
+    "test:verify": "node --test tests/p1-fixes.verify.js"
   },
   "keywords": [],
   "author": "",

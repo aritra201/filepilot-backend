@@ -1,12 +1,144 @@
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
 const multer = require('multer');
 const filesService = require('./files.service');
 const { success, error } = require('../../utils/responseBuilder');
 const { MNT_ROOT } = require('../../common/common');
 
+/**
+ * Upload admission limits (P1 #8).
+ *
+ * Previously both upload routes used Multer memory storage with a 5 GiB
+ * per-file limit and no file-count limit, so one request could buffer
+ * multiple gigabytes in the API process. Now:
+ * - Chunk uploads (clients send 2 MiB chunks) are capped at 4 MiB in
+ *   memory, one file per request.
+ * - Normal uploads stream to a temp file on disk (never RAM), capped per
+ *   file and per request, with a bounded number of files.
+ * - Concurrent upload requests are bounded; excess requests get 503
+ *   instead of piling up. Temp files are always cleaned up.
+ * Limits are tunable via env: MAX_UPLOAD_FILE_BYTES,
+ * MAX_UPLOAD_TOTAL_BYTES, MAX_UPLOAD_FILES, MAX_CHUNK_BYTES.
+ */
+const MAX_CHUNK_BYTES = Number(process.env.MAX_CHUNK_BYTES) || 4 * 1024 * 1024;
+const MAX_UPLOAD_FILE_BYTES =
+  Number(process.env.MAX_UPLOAD_FILE_BYTES) || 5 * 1024 * 1024 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES =
+  Number(process.env.MAX_UPLOAD_TOTAL_BYTES) || 10 * 1024 * 1024 * 1024;
+const MAX_UPLOAD_FILES = Number(process.env.MAX_UPLOAD_FILES) || 20;
+const MAX_CONCURRENT_UPLOADS = 2;
+const MAX_CONCURRENT_CHUNKS = 8;
+
+const uploadTmpDir = path.join(os.tmpdir(), 'filepilot-uploads');
+fs.mkdirSync(uploadTmpDir, { recursive: true });
+
 const multerUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 1024 * 1024 * 1024 * 5 },
+  storage: multer.diskStorage({
+    destination: uploadTmpDir,
+    filename: (req, file, cb) => {
+      cb(null, `${Date.now()}-${crypto.randomUUID()}.upload`);
+    },
+  }),
+  limits: {
+    fileSize: MAX_UPLOAD_FILE_BYTES,
+    files: MAX_UPLOAD_FILES,
+    fields: 10,
+    fieldSize: 64 * 1024,
+  },
 });
+
+const multerChunkUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_CHUNK_BYTES,
+    files: 1,
+    fields: 10,
+    fieldSize: 64 * 1024,
+  },
+});
+
+/** Bounded-concurrency gate; rejects with 503 instead of queueing in RAM. */
+function concurrencyGate(maxConcurrent, label) {
+  let active = 0;
+  return function gate(req, res, next) {
+    if (active >= maxConcurrent) {
+      return res.status(503).json({
+        success: false,
+        message: `Too many concurrent ${label}. Please retry shortly.`,
+        code: 'UPLOAD_BUSY',
+      });
+    }
+    active += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      active -= 1;
+    };
+    res.on('finish', release);
+    res.on('close', release);
+    return next();
+  };
+}
+
+/** Reject oversized requests from Content-Length before Multer reads them. */
+function contentLengthCap(maxBytes) {
+  return function cap(req, res, next) {
+    const length = Number(req.headers['content-length']);
+    if (Number.isFinite(length) && length > maxBytes) {
+      return res.status(413).json({
+        success: false,
+        message: 'Upload is too large',
+        code: 'UPLOAD_TOO_LARGE',
+      });
+    }
+    return next();
+  };
+}
+
+/** Run a Multer middleware and translate its errors into API responses. */
+function runMulter(middleware) {
+  return function multerRunner(req, res, next) {
+    middleware(req, res, (err) => {
+      if (!err) return next();
+      cleanupTempFiles(req);
+      if (err.code === 'LIMIT_FILE_SIZE' || err.code === 'LIMIT_FILE_COUNT') {
+        return res.status(413).json({
+          success: false,
+          message:
+            err.code === 'LIMIT_FILE_COUNT'
+              ? `Too many files in one upload (max ${MAX_UPLOAD_FILES})`
+              : 'Uploaded file/chunk is too large',
+          code: 'UPLOAD_TOO_LARGE',
+        });
+      }
+      return error.badRequest(res, err.message || 'Invalid upload');
+    });
+  };
+}
+
+function cleanupTempFiles(req) {
+  const files = req.files || (req.file ? [req.file] : []);
+  for (const file of files) {
+    if (file.path) {
+      fs.promises.unlink(file.path).catch(() => {});
+    }
+  }
+}
+
+const uploadMiddleware = [
+  concurrencyGate(MAX_CONCURRENT_UPLOADS, 'uploads'),
+  contentLengthCap(MAX_UPLOAD_TOTAL_BYTES),
+  runMulter(multerUpload.array('files', MAX_UPLOAD_FILES)),
+];
+
+const uploadChunkMiddleware = [
+  concurrencyGate(MAX_CONCURRENT_CHUNKS, 'chunk uploads'),
+  contentLengthCap(MAX_CHUNK_BYTES + 1024 * 1024),
+  runMulter(multerChunkUpload.single('chunk')),
+];
 
 function handleError(res, err, fallback) {
   if (err.statusCode === 413 || err.code === 'INSUFFICIENT_STORAGE') {
@@ -18,8 +150,20 @@ function handleError(res, err, fallback) {
       requiredBytes: err.requiredBytes,
     });
   }
-  if (err.statusCode === 400) return error.badRequest(res, err.message);
-  if (err.statusCode === 403) return error.forbidden(res, err.message);
+  if (err.statusCode === 400) {
+    return res.status(400).json({
+      success: false,
+      message: err.message,
+      ...(err.code ? { code: err.code } : {}),
+    });
+  }
+  if (err.statusCode === 403) {
+    return res.status(403).json({
+      success: false,
+      message: err.message,
+      ...(err.code ? { code: err.code } : {}),
+    });
+  }
   if (err.statusCode === 404) return error.notFound(res, err.message);
   if (err.statusCode === 409) {
     return res.status(409).json({
@@ -143,6 +287,8 @@ const upload = async (req, res) => {
     return success.ok(res, 'Upload complete', data);
   } catch (err) {
     return handleError(res, err, 'Upload failed');
+  } finally {
+    cleanupTempFiles(req);
   }
 };
 
@@ -241,6 +387,9 @@ const stream = async (req, res) => {
 
 module.exports = {
   multerUpload,
+  multerChunkUpload,
+  uploadMiddleware,
+  uploadChunkMiddleware,
   list,
   mkdir,
   rename,

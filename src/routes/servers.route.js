@@ -2,6 +2,7 @@ const express = require('express');
 const { authMiddleware } = require('../middlewares/authMiddleware');
 const { validateRequest } = require('../middlewares/requestValidator');
 const { requireConnectedServer } = require('../middlewares/requireConnectedServer');
+const { rateLimits } = require('../middlewares/rateLimit');
 const serverController = require('../modules/servers/server.controller');
 const serverDto = require('../modules/servers/server.dto');
 const fileController = require('../modules/files/file.controller');
@@ -17,6 +18,7 @@ router.get('/', serverController.list);
 
 router.post(
   '/connect',
+  ...rateLimits.sshConnect,
   serverDto.connectValidation,
   validateRequest,
   serverController.firstConnect
@@ -38,6 +40,7 @@ router.delete(
 
 router.post(
   '/:id/connect',
+  ...rateLimits.sshConnect,
   serverDto.reconnectValidation,
   validateRequest,
   serverController.reconnect

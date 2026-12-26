@@ -33,6 +33,8 @@ async function refreshDashboard(userId, savedServerId) {
     throw createAppError('Server not connected', 409, 'NOT_CONNECTED');
   }
 
+  // Async scans run in-process in the API (they need the live SSH
+  // connection); there is no separate worker anymore (P1 #10).
   const useAsyncQueue = process.env.STORAGE_SCAN_ASYNC === 'true';
 
   if (useAsyncQueue) {
@@ -45,7 +47,7 @@ async function refreshDashboard(userId, savedServerId) {
         message: 'Storage scan queued',
       };
     } catch (err) {
-      console.warn('Queue unavailable, running storage scan inline:', err.message);
+      console.warn('Could not schedule storage scan, running inline:', err.message);
     }
   }
 

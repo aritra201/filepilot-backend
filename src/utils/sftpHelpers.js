@@ -1,6 +1,7 @@
 const path = require('path');
 const { MNT_ROOT } = require('../common/common');
-const { joinRemotePath } = require('./pathValidator');
+const { joinRemotePath, createAppError } = require('./pathValidator');
+const { assertCanonicalWithinMnt } = require('./remotePathGuard');
 
 /** ssh2-sftp-client exposes isDirectory as a boolean; raw ssh2 Stats use a method. */
 function isSftpDirectory(stat) {
@@ -46,28 +47,104 @@ async function statEntry(sftp, filePath) {
   };
 }
 
-async function deleteRecursive(sftp, targetPath) {
-  const stat = await sftp.stat(targetPath);
-  if (isSftpDirectory(stat)) {
-    const children = await sftp.list(targetPath);
-    for (const child of children) {
-      if (child.name === '.' || child.name === '..') continue;
-      await deleteRecursive(sftp, joinRemotePath(targetPath, child.name));
-    }
-    await sftp.rmdir(targetPath);
-  } else {
-    await sftp.delete(targetPath);
+/** True if `candidate` equals `base` or is nested inside it (segment-aware). */
+function isSameOrDescendant(candidate, base) {
+  return candidate === base || candidate.startsWith(`${base}/`);
+}
+
+/**
+ * Reject copy/move destinations that are the source itself or inside the
+ * source directory (P1 #5). Without this, copying a folder into its own
+ * descendant recurses forever creating nested folders.
+ */
+function assertValidCopyMoveDestination(srcPath, destPath) {
+  if (srcPath === destPath) {
+    throw createAppError(
+      'Source and destination are the same path',
+      400,
+      'SAME_PATH'
+    );
+  }
+  if (isSameOrDescendant(destPath, srcPath)) {
+    throw createAppError(
+      'Cannot copy or move a folder into itself or its own subfolder',
+      400,
+      'INVALID_DESTINATION'
+    );
   }
 }
 
+/** lstat-based existence check: a symlink (even broken) counts as existing. */
+async function remoteEntryExists(sftp, targetPath) {
+  try {
+    await sftp.lstat(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function assertDestinationFree(sftp, destPath) {
+  if (await remoteEntryExists(sftp, destPath)) {
+    throw createAppError(
+      'A file or folder already exists at the destination',
+      409,
+      'DESTINATION_EXISTS'
+    );
+  }
+}
+
+function isSftpSymlink(stat) {
+  if (!stat) return false;
+  if (typeof stat.isSymbolicLink === 'function') return stat.isSymbolicLink();
+  return Boolean(stat.isSymbolicLink);
+}
+
+/**
+ * Recursive delete that never follows symlinks (P1 #2): a symlink is
+ * removed as a link, its target is never listed or touched.
+ */
+async function deleteRecursive(sftp, targetPath) {
+  const stat = await sftp.lstat(targetPath);
+  if (isSftpSymlink(stat) || !isSftpDirectory(stat)) {
+    await sftp.delete(targetPath);
+    return;
+  }
+  const children = await sftp.list(targetPath);
+  for (const child of children) {
+    if (child.name === '.' || child.name === '..') continue;
+    await deleteRecursive(sftp, joinRemotePath(targetPath, child.name));
+  }
+  await sftp.rmdir(targetPath);
+}
+
+/**
+ * Copy a file or directory tree. The destination must not already exist
+ * (P1 #6: no silent overwrite) and must not be the source or inside it
+ * (P1 #5). Symlinks are only followed when they resolve inside /mnt
+ * (P1 #2); a symlink escaping the boundary aborts the copy.
+ */
 async function copyEntry(sftp, srcPath, destPath) {
-  const stat = await sftp.stat(srcPath);
-  if (isSftpDirectory(stat)) {
-    await sftp.mkdir(destPath, true);
+  assertValidCopyMoveDestination(srcPath, destPath);
+  await assertDestinationFree(sftp, destPath);
+  await copyEntryInner(sftp, srcPath, destPath);
+}
+
+async function copyEntryInner(sftp, srcPath, destPath) {
+  const stat = await sftp.lstat(srcPath);
+
+  if (isSftpSymlink(stat)) {
+    // Only follow links that stay inside the /mnt boundary.
+    await assertCanonicalWithinMnt(sftp, srcPath);
+  }
+
+  const followed = isSftpSymlink(stat) ? await sftp.stat(srcPath) : stat;
+  if (isSftpDirectory(followed)) {
+    await sftp.mkdir(destPath, false);
     const children = await sftp.list(srcPath);
     for (const child of children) {
       if (child.name === '.' || child.name === '..') continue;
-      await copyEntry(
+      await copyEntryInner(
         sftp,
         joinRemotePath(srcPath, child.name),
         joinRemotePath(destPath, child.name)
@@ -78,23 +155,53 @@ async function copyEntry(sftp, srcPath, destPath) {
   }
 }
 
+/**
+ * Stream-copy one file with exclusive creation ('wx'), so an existing
+ * destination can never be truncated/overwritten (P1 #6). On failure the
+ * partial destination created by this copy is removed.
+ */
 function streamCopyFile(sftp, srcPath, destPath) {
   return new Promise((resolve, reject) => {
     const readStream = sftp.createReadStream(srcPath);
-    const writeStream = sftp.createWriteStream(destPath);
+    const writeStream = sftp.createWriteStream(destPath, { flags: 'wx' });
+    let settled = false;
 
-    readStream.on('error', reject);
-    writeStream.on('error', reject);
-    writeStream.on('close', resolve);
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      readStream.destroy?.();
+      writeStream.destroy?.();
+      // Best-effort cleanup of the partial file we just created.
+      Promise.resolve(sftp.delete(destPath))
+        .catch(() => {})
+        .finally(() => reject(err));
+    };
+
+    readStream.on('error', fail);
+    writeStream.on('error', fail);
+    writeStream.on('close', () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    });
     readStream.pipe(writeStream);
   });
 }
 
+/**
+ * Move via rename, falling back to copy+delete. The destination must not
+ * already exist (P1 #6) and must not be inside the source (P1 #5); the
+ * source is only deleted after a complete copy succeeds.
+ */
 async function moveEntry(sftp, srcPath, destPath) {
+  assertValidCopyMoveDestination(srcPath, destPath);
+  await assertDestinationFree(sftp, destPath);
   try {
     await sftp.rename(srcPath, destPath);
-  } catch {
-    await copyEntry(sftp, srcPath, destPath);
+  } catch (renameErr) {
+    // If the destination appeared in the meantime, do not overwrite it.
+    await assertDestinationFree(sftp, destPath);
+    await copyEntryInner(sftp, srcPath, destPath);
     await deleteRecursive(sftp, srcPath);
   }
 }
@@ -132,6 +239,11 @@ function inferMimeCategory(filename) {
 
 module.exports = {
   isSftpDirectory,
+  isSftpSymlink,
+  isSameOrDescendant,
+  assertValidCopyMoveDestination,
+  remoteEntryExists,
+  assertDestinationFree,
   mapSftpEntry,
   listDirectory,
   statEntry,

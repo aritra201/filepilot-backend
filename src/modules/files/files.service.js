@@ -1,6 +1,7 @@
+const fs = require('fs');
 const path = require('path');
 const mime = require('mime-types');
-const archiver = require('archiver');
+const { ZipArchive } = require('archiver');
 const { MNT_ROOT } = require('../../common/common');
 const sshService = require('../ssh/ssh.service');
 const {
@@ -19,48 +20,59 @@ const {
   getMountPointFromPath,
   isMountDevicePath,
   isSftpDirectory,
+  isSftpSymlink,
+  remoteEntryExists,
+  assertDestinationFree,
+  assertValidCopyMoveDestination,
 } = require('../../utils/sftpHelpers');
+const {
+  assertCanonicalWithinMnt,
+  assertDestinationWithinMnt,
+} = require('../../utils/remotePathGuard');
 const { isVideoPath, probeMp4, readSftpRange } = require('../../utils/mp4Probe');
 const { readSuffixRange } = require('../../utils/videoTailCache');
 const uploadProgress = require('../../services/uploadProgress.service');
 
-function writeBufferToSftp(sftp, destPath, buffer, onChunkWritten) {
-  const CHUNK_SIZE = 64 * 1024;
-
+/**
+ * Stream an uploaded file to SFTP without buffering it in memory (P1 #8).
+ * `file` is a multer file: normally disk-backed (file.path) for the normal
+ * upload route; file.buffer is still accepted for compatibility. The
+ * destination is created exclusively ('wx') so an upload can never
+ * truncate an existing file, and a partial destination is removed on
+ * failure.
+ */
+function writeUploadToSftp(sftp, destPath, file, onChunkWritten) {
   return new Promise((resolve, reject) => {
-    const writeStream = sftp.createWriteStream(destPath);
-    let offset = 0;
+    const writeStream = sftp.createWriteStream(destPath, { flags: 'wx' });
+    let written = 0;
     let settled = false;
 
-    const finish = (err) => {
+    const fail = (err) => {
       if (settled) return;
       settled = true;
-      if (err) reject(err);
-      else resolve();
+      readStream?.destroy?.();
+      writeStream.destroy?.();
+      Promise.resolve(sftp.delete(destPath))
+        .catch(() => {})
+        .finally(() => reject(err));
     };
 
-    writeStream.on('error', finish);
+    const readStream = file.path
+      ? fs.createReadStream(file.path)
+      : require('stream').Readable.from(file.buffer || Buffer.alloc(0));
 
-    const pump = () => {
-      try {
-        while (offset < buffer.length) {
-          const end = Math.min(offset + CHUNK_SIZE, buffer.length);
-          const chunk = buffer.subarray(offset, end);
-          const canContinue = writeStream.write(chunk);
-          offset = end;
-          if (onChunkWritten) onChunkWritten(offset);
-          if (!canContinue) {
-            writeStream.once('drain', pump);
-            return;
-          }
-        }
-        writeStream.end(() => finish());
-      } catch (err) {
-        finish(err);
-      }
-    };
-
-    pump();
+    readStream.on('data', (chunk) => {
+      written += chunk.length;
+      if (onChunkWritten) onChunkWritten(written);
+    });
+    readStream.on('error', fail);
+    writeStream.on('error', fail);
+    writeStream.on('close', () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    });
+    readStream.pipe(writeStream);
   });
 }
 
@@ -68,11 +80,29 @@ function getSftp(userId, savedServerId) {
   return sshService.getConnection(userId, savedServerId).sftp;
 }
 
+/**
+ * Require a path's canonical (symlink-resolved) location to stay inside
+ * /mnt (P1 #2). For delete/rename of a symlink itself the link may be
+ * acted on directly: removing/renaming a link never touches its target.
+ */
+async function assertWithinMnt(sftp, targetPath, { allowSymlinkItself = false } = {}) {
+  if (allowSymlinkItself) {
+    try {
+      const stat = await sftp.lstat(targetPath);
+      if (isSftpSymlink(stat)) return targetPath;
+    } catch {
+      /* fall through to canonical check, which surfaces not-found */
+    }
+  }
+  return assertCanonicalWithinMnt(sftp, targetPath);
+}
+
 async function listFiles(userId, savedServerId, rawPath) {
   const path = normalizeAndValidatePath(rawPath || MNT_ROOT);
   const sftp = getSftp(userId, savedServerId);
   const isRoot = path === MNT_ROOT;
 
+  await assertWithinMnt(sftp, path);
   const entries = await listDirectory(sftp, path, { isRootListing: isRoot });
 
   return {
@@ -88,6 +118,10 @@ async function mkdir(userId, savedServerId, rawPath) {
     throw createAppError('Cannot create folder at /mnt root', 400);
   }
   const sftp = getSftp(userId, savedServerId);
+  await assertDestinationWithinMnt(sftp, path);
+  if (await remoteEntryExists(sftp, path)) {
+    throw createAppError('A file or folder already exists at this path', 409, 'DESTINATION_EXISTS');
+  }
   await sftp.mkdir(path, true);
   return { path, created: true };
 }
@@ -108,6 +142,9 @@ async function rename(userId, savedServerId, rawPath, newName) {
   normalizeAndValidatePath(destPath);
 
   const sftp = getSftp(userId, savedServerId);
+  await assertWithinMnt(sftp, path, { allowSymlinkItself: true });
+  await assertDestinationWithinMnt(sftp, destPath);
+  await assertDestinationFree(sftp, destPath);
   await sftp.rename(path, destPath);
 
   return { oldPath: path, newPath: destPath };
@@ -120,6 +157,7 @@ async function remove(userId, savedServerId, rawPath) {
   }
 
   const sftp = getSftp(userId, savedServerId);
+  await assertWithinMnt(sftp, path, { allowSymlinkItself: true });
   await deleteRecursive(sftp, path);
   return { path, deleted: true };
 }
@@ -127,7 +165,10 @@ async function remove(userId, savedServerId, rawPath) {
 async function copy(userId, savedServerId, rawSrc, rawDest) {
   const srcPath = normalizeAndValidatePath(rawSrc);
   const destPath = normalizeAndValidatePath(rawDest);
+  assertValidCopyMoveDestination(srcPath, destPath);
   const sftp = getSftp(userId, savedServerId);
+  await assertWithinMnt(sftp, srcPath, { allowSymlinkItself: true });
+  await assertDestinationWithinMnt(sftp, destPath);
   await copyEntry(sftp, srcPath, destPath);
   return { srcPath, destPath, copied: true };
 }
@@ -135,7 +176,10 @@ async function copy(userId, savedServerId, rawSrc, rawDest) {
 async function move(userId, savedServerId, rawSrc, rawDest) {
   const srcPath = normalizeAndValidatePath(rawSrc);
   const destPath = normalizeAndValidatePath(rawDest);
+  assertValidCopyMoveDestination(srcPath, destPath);
   const sftp = getSftp(userId, savedServerId);
+  await assertWithinMnt(sftp, srcPath, { allowSymlinkItself: true });
+  await assertDestinationWithinMnt(sftp, destPath);
   await moveEntry(sftp, srcPath, destPath);
   return { srcPath, destPath, moved: true };
 }
@@ -143,6 +187,7 @@ async function move(userId, savedServerId, rawSrc, rawDest) {
 async function getInfo(userId, savedServerId, rawPath) {
   const path = normalizeAndValidatePath(rawPath);
   const sftp = getSftp(userId, savedServerId);
+  await assertWithinMnt(sftp, path);
   const info = await statEntry(sftp, path);
 
   if (info.type === 'directory' && isMountDevicePath(path)) {
@@ -186,12 +231,9 @@ async function checkAvailableSpace(userId, savedServerId, targetPath, requiredBy
 }
 
 async function remoteFileExists(sftp, filePath) {
-  try {
-    const stat = await sftp.stat(filePath);
-    return !isSftpDirectory(stat);
-  } catch {
-    return false;
-  }
+  // lstat-based: symlinks (even broken ones) count as existing, so an
+  // upload never writes through a pre-planted link (P1 #2/#6).
+  return remoteEntryExists(sftp, filePath);
 }
 
 async function resolveUniqueUploadFilename(sftp, dirPath, originalName) {
@@ -215,6 +257,7 @@ async function uploadFiles(userId, savedServerId, targetDir, files, totalSize, u
   }
 
   const uploadBytes = totalSize ?? files.reduce((sum, f) => sum + (f.size || 0), 0);
+  await assertWithinMnt(getSftp(userId, savedServerId), dirPath);
   await checkAvailableSpace(userId, savedServerId, dirPath, uploadBytes);
 
   if (uploadId) {
@@ -230,7 +273,7 @@ async function uploadFiles(userId, savedServerId, targetDir, files, totalSize, u
       const destPath = joinRemotePath(dirPath, savedName);
       normalizeAndValidatePath(destPath);
 
-      await writeBufferToSftp(sftp, destPath, file.buffer, (fileWritten) => {
+      await writeUploadToSftp(sftp, destPath, file, (fileWritten) => {
         const cumulative = results.reduce((sum, r) => sum + r.size, 0) + fileWritten;
         if (uploadId) uploadProgress.update(uploadId, cumulative);
       });
@@ -314,6 +357,7 @@ function pipeSftpReadStream(sftp, filePath, res, options = {}) {
     fileSize = null,
     omitDisposition = false,
     preferTailCache = false,
+    fileMtime = null,
   } = options;
 
   const RANGE_BUFFER_MAX = 4 * 1024 * 1024;
@@ -362,7 +406,7 @@ function pipeSftpReadStream(sftp, filePath, res, options = {}) {
         const useTail =
           preferTailCache && start >= Math.max(0, size - TAIL_WINDOW);
         const buffer = useTail
-          ? await readSuffixRange(sftp, filePath, size, start, end)
+          ? await readSuffixRange(sftp, filePath, size, start, end, fileMtime)
           : await readSftpRange(sftp, filePath, start, end);
         res.end(buffer);
         resolve();
@@ -383,6 +427,7 @@ function pipeSftpReadStream(sftp, filePath, res, options = {}) {
 async function downloadFile(userId, savedServerId, rawPath, res, rangeHeader = null) {
   const path = normalizeAndValidatePath(rawPath);
   const sftp = getSftp(userId, savedServerId);
+  await assertWithinMnt(sftp, path);
   const stat = await sftp.stat(path);
 
   if (isSftpDirectory(stat)) {
@@ -395,12 +440,14 @@ async function downloadFile(userId, savedServerId, rawPath, res, rangeHeader = n
     disposition: 'attachment',
     rangeHeader,
     fileSize: stat.size,
+    fileMtime: stat.modifyTime ?? null,
   });
 }
 
 async function streamFile(userId, savedServerId, rawPath, res, rangeHeader = null) {
   const filePath = normalizeAndValidatePath(rawPath);
   const sftp = getSftp(userId, savedServerId);
+  await assertWithinMnt(sftp, filePath);
   const stat = await sftp.stat(filePath);
 
   if (isSftpDirectory(stat)) {
@@ -427,7 +474,39 @@ async function streamFile(userId, savedServerId, rawPath, res, rangeHeader = nul
     fileSize: stat.size,
     omitDisposition: isVideoStream,
     preferTailCache: isVideoStream,
+    fileMtime: stat.modifyTime ?? null,
   });
+}
+
+/**
+ * Append a remote directory tree to a ZipArchive. Symlinks are only
+ * followed when they resolve inside /mnt (P1 #2); other special files
+ * (sockets, FIFOs, devices) are skipped.
+ */
+async function appendDirToArchive(sftp, currentPath, zipPrefix, archive) {
+  const items = await sftp.list(currentPath);
+  for (const item of items) {
+    if (item.name === '.' || item.name === '..') continue;
+    const fullPath = joinRemotePath(currentPath, item.name);
+    const archivePath = zipPrefix ? `${zipPrefix}/${item.name}` : item.name;
+    const isDir = item.type === 'd' || item.type === 'dir';
+    const isLink = item.type === 'l';
+
+    if (isLink) {
+      await assertCanonicalWithinMnt(sftp, fullPath);
+      const targetStat = await sftp.stat(fullPath);
+      if (isSftpDirectory(targetStat)) {
+        await appendDirToArchive(sftp, fullPath, archivePath, archive);
+      } else {
+        archive.append(sftp.createReadStream(fullPath), { name: archivePath });
+      }
+    } else if (isDir) {
+      await appendDirToArchive(sftp, fullPath, archivePath, archive);
+    } else if (item.type === '-' || item.type === 'file' || !item.type) {
+      archive.append(sftp.createReadStream(fullPath), { name: archivePath });
+    }
+    // else: skip special files
+  }
 }
 
 async function downloadFolderAsZip(userId, savedServerId, folderPath, res) {
@@ -437,31 +516,33 @@ async function downloadFolderAsZip(userId, savedServerId, folderPath, res) {
   res.set('Content-Type', 'application/zip');
   res.set('Content-Disposition', `attachment; filename="${folderName}.zip"`);
 
-  const archive = archiver('zip', { zlib: { level: 5 } });
-  archive.on('error', (err) => {
-    throw err;
+  // Archiver 8 exports named classes; it is not a callable factory (P1 #11).
+  const archive = new ZipArchive({ zlib: { level: 5 } });
+
+  const archiveDone = new Promise((resolve, reject) => {
+    archive.on('error', reject);
+    archive.on('warning', (err) => {
+      if (err.code !== 'ENOENT') reject(err);
+    });
+    res.on('finish', resolve);
+    res.on('close', resolve);
   });
+  // Prevent unhandled rejection if appendDir fails before we await below.
+  archiveDone.catch(() => {});
+
   archive.pipe(res);
 
-  async function appendDir(currentPath, zipPrefix) {
-    const items = await sftp.list(currentPath);
-    for (const item of items) {
-      if (item.name === '.' || item.name === '..') continue;
-      const fullPath = joinRemotePath(currentPath, item.name);
-      const archivePath = zipPrefix ? `${zipPrefix}/${item.name}` : item.name;
-      const isDir = item.type === 'd' || item.type === 'dir';
-
-      if (isDir) {
-        await appendDir(fullPath, archivePath);
-      } else {
-        const readStream = sftp.createReadStream(fullPath);
-        archive.append(readStream, { name: archivePath });
-      }
+  try {
+    await appendDirToArchive(sftp, folderPath, '', archive);
+    await archive.finalize();
+    await archiveDone;
+  } catch (err) {
+    archive.abort?.();
+    if (!res.headersSent) {
+      throw err;
     }
+    res.destroy(err);
   }
-
-  await appendDir(folderPath, '');
-  await archive.finalize();
 }
 
 function stagingDirFor(dirPath) {
@@ -514,10 +595,23 @@ async function uploadChunk(
   }
 
   const sftp = getSftp(userId, savedServerId);
+  await assertWithinMnt(sftp, dirPath);
   const stagingDir = stagingDirFor(dirPath);
   await sftp.mkdir(stagingDir, true);
+  // A pre-planted .filepilot-uploads symlink must not redirect chunks
+  // outside /mnt (P1 #2).
+  await assertWithinMnt(sftp, stagingDir);
   const partialPath = partialPathFor(stagingDir, uploadId);
   normalizeAndValidatePath(partialPath);
+  try {
+    const partialStat = await sftp.lstat(partialPath);
+    if (isSftpSymlink(partialStat)) {
+      throw createAppError('Upload staging path is a symlink', 403, 'PATH_OUTSIDE_MNT');
+    }
+  } catch (err) {
+    if (err.code === 'PATH_OUTSIDE_MNT') throw err;
+    /* not existing yet is fine */
+  }
 
   const existingSize = (await getRemoteFileSize(sftp, partialPath)) ?? 0;
   if (startOffset !== existingSize) {
@@ -573,6 +667,7 @@ async function getChunkUploadStatus(userId, savedServerId, targetDir, uploadId) 
   }
 
   const sftp = getSftp(userId, savedServerId);
+  await assertWithinMnt(sftp, dirPath);
   const stagingDir = stagingDirFor(dirPath);
   const partialPath = partialPathFor(stagingDir, uploadId);
   normalizeAndValidatePath(partialPath);
@@ -582,6 +677,9 @@ async function getChunkUploadStatus(userId, savedServerId, targetDir, uploadId) 
 }
 
 module.exports = {
+  // Exported for isolated tests.
+  appendDirToArchive,
+  downloadFolderAsZip,
   listFiles,
   mkdir,
   rename,

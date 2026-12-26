@@ -1,9 +1,11 @@
+const crypto = require('crypto');
 const SftpClient = require('ssh2-sftp-client');
 const { DEFAULT_SSH_PORT, SSH_CONNECT_TIMEOUT_MS, MNT_ROOT } = require('../../common/common');
 const { setServerSession, clearServerSession, getServerSession } = require('../../config/redis');
 const { shellEscapePath, createAppError } = require('../../utils/pathValidator');
 const { listDirectory } = require('../../utils/sftpHelpers');
 const { parseDfOutput } = require('../../utils/dashboardHelper');
+const { clearTailCache } = require('../../utils/videoTailCache');
 
 /** Allow-listed SSH exec templates — paths must be pre-validated and shell-escaped */
 const EXEC_TEMPLATES = {
@@ -12,6 +14,12 @@ const EXEC_TEMPLATES = {
   FIND_FILES: (escapedPath) => `find ${escapedPath} -type f 2>/dev/null`,
   STAT_SIZE: (escapedPath) => `stat -c%s ${escapedPath} 2>/dev/null`,
 };
+
+/** OpenSSH-style SHA256 fingerprint of a raw host key buffer. */
+function hostKeyFingerprint(keyBuffer) {
+  const digest = crypto.createHash('sha256').update(keyBuffer).digest('base64');
+  return `SHA256:${digest.replace(/=+$/, '')}`;
+}
 
 class SshConnectionManager {
   constructor() {
@@ -27,7 +35,35 @@ class SshConnectionManager {
     return createAppError('Server not connected', 409, 'NOT_CONNECTED');
   }
 
-  async connect(userId, savedServerId, { host, port, username, password }) {
+  /**
+   * Connect with SSH host-key verification (P1 #9).
+   *
+   * - If `expectedHostKeyFingerprint` is pinned for this saved server, the
+   *   presented key must match it exactly; a mismatch aborts the handshake
+   *   before the password is sent and throws 409 HOST_KEY_CHANGED.
+   * - If nothing is pinned yet, the caller must make a deliberate trust
+   *   decision: pass `trustHostKey: true` together with the fingerprint the
+   *   user confirmed (`confirmedHostKeyFingerprint`). Without that, the
+   *   handshake is aborted before authentication and 409
+   *   HOST_KEY_CONFIRMATION_REQUIRED is thrown carrying the fingerprint to
+   *   show the user. The password is never sent to an unverified host.
+   *
+   * Returns the pool entry including `hostKeyFingerprint` so the caller can
+   * pin it on the saved server after a confirmed first connection.
+   */
+  async connect(
+    userId,
+    savedServerId,
+    {
+      host,
+      port,
+      username,
+      password,
+      expectedHostKeyFingerprint = null,
+      trustHostKey = false,
+      confirmedHostKeyFingerprint = null,
+    }
+  ) {
     const sessionKey = this.buildSessionKey(userId, savedServerId);
 
     if (this.pool.has(sessionKey)) {
@@ -35,12 +71,28 @@ class SshConnectionManager {
     }
 
     const sftp = new SftpClient();
+    let presentedFingerprint = null;
+    let hostKeyRejection = null;
+
     const connectConfig = {
       host,
       port: port || DEFAULT_SSH_PORT,
       username,
       password,
       readyTimeout: SSH_CONNECT_TIMEOUT_MS,
+      hostVerifier: (keyBuffer) => {
+        presentedFingerprint = hostKeyFingerprint(keyBuffer);
+        if (expectedHostKeyFingerprint) {
+          if (presentedFingerprint === expectedHostKeyFingerprint) return true;
+          hostKeyRejection = 'changed';
+          return false;
+        }
+        if (trustHostKey && confirmedHostKeyFingerprint === presentedFingerprint) {
+          return true;
+        }
+        hostKeyRejection = 'confirmation_required';
+        return false;
+      },
     };
 
     try {
@@ -51,6 +103,27 @@ class SshConnectionManager {
         await sftp.end();
       } catch {
         /* ignore */
+      }
+      if (hostKeyRejection === 'changed') {
+        const changed = createAppError(
+          'SSH host key has changed since this server was trusted. ' +
+            'Connection refused. If the server was legitimately rebuilt, ' +
+            'remove and re-add it to trust the new key.',
+          409,
+          'HOST_KEY_CHANGED'
+        );
+        changed.expectedHostKeyFingerprint = expectedHostKeyFingerprint;
+        changed.presentedHostKeyFingerprint = presentedFingerprint;
+        throw changed;
+      }
+      if (hostKeyRejection === 'confirmation_required') {
+        const confirm = createAppError(
+          'Confirm the SSH host key fingerprint before connecting to this server for the first time.',
+          409,
+          'HOST_KEY_CONFIRMATION_REQUIRED'
+        );
+        confirm.hostKeyFingerprint = presentedFingerprint;
+        throw confirm;
       }
       const message = err.message || 'Failed to connect to server';
       throw createAppError(message, 400, 'SSH_CONNECT_FAILED');
@@ -64,6 +137,7 @@ class SshConnectionManager {
       port: port || DEFAULT_SSH_PORT,
       username,
       connectedAt: new Date(),
+      hostKeyFingerprint: presentedFingerprint,
     };
 
     this.pool.set(sessionKey, entry);
@@ -86,6 +160,7 @@ class SshConnectionManager {
     if (!entry) return;
 
     this.pool.delete(sessionKey);
+    clearTailCache(entry.sftp);
     try {
       await entry.sftp.end();
     } catch {
@@ -120,6 +195,7 @@ class SshConnectionManager {
     }
 
     this.pool.delete(sessionKey);
+    clearTailCache(entry.sftp);
 
     try {
       await entry.sftp.end();
@@ -197,5 +273,7 @@ class SshConnectionManager {
 }
 
 const sshConnectionManager = new SshConnectionManager();
+
+sshConnectionManager.hostKeyFingerprint = hostKeyFingerprint;
 
 module.exports = sshConnectionManager;

@@ -1,53 +1,85 @@
+const crypto = require('crypto');
 const { authConfig } = require('../config/config');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
 
+/**
+ * Every token carries an explicit purpose (tokenType), issuer and audience,
+ * and verifiers require all three (P1 #3). A password-reset token therefore
+ * can never be accepted as an API access token, even though both are signed
+ * with JWT_SECRET. Every token also gets a random jti so two tokens minted
+ * in the same second are never identical (P1 #4).
+ */
+const TOKEN_ISSUER = 'filepilot-api';
+const TOKEN_AUDIENCES = {
+  access: 'filepilot-access',
+  refresh: 'filepilot-refresh',
+  password_reset: 'filepilot-password-reset',
+};
+
+function signToken(claims, tokenType, secret, expiresIn) {
+  return jwt.sign({ ...claims, tokenType }, secret, {
+    expiresIn,
+    issuer: TOKEN_ISSUER,
+    audience: TOKEN_AUDIENCES[tokenType],
+    jwtid: crypto.randomUUID(),
+  });
+}
+
+function verifyToken(token, tokenType, secret, options = {}) {
+  const decoded = jwt.verify(token, secret, {
+    issuer: TOKEN_ISSUER,
+    audience: TOKEN_AUDIENCES[tokenType],
+    ...options,
+  });
+  if (decoded.tokenType !== tokenType) {
+    throw new Error('Invalid token type');
+  }
+  return decoded;
+}
+
 function generateRefreshToken({ userId, email, displayName }) {
-  return jwt.sign(
-    { userId, email, displayName, tokenType: 'refresh' },
+  return signToken(
+    { userId, email, displayName },
+    'refresh',
     authConfig.JWT_SECRET_REFRESH,
-    { expiresIn: authConfig.JWT_REFRESH_EXPIRY }
+    authConfig.JWT_REFRESH_EXPIRY
   );
 }
 
 function generateAccessToken({ userId, email, displayName }) {
-  return jwt.sign(
+  return signToken(
     { userId, email, displayName },
+    'access',
     authConfig.JWT_SECRET,
-    { expiresIn: authConfig.JWT_ACCESS_EXPIRY }
+    authConfig.JWT_ACCESS_EXPIRY
   );
 }
 
 function generatePasswordResetToken({ userId, email }) {
-  return jwt.sign(
-    { userId, email, tokenType: 'password_reset' },
-    authConfig.JWT_SECRET,
-    { expiresIn: '1h' }
-  );
+  return signToken({ userId, email }, 'password_reset', authConfig.JWT_SECRET, '1h');
 }
 
 function verifyAccessToken(token) {
-  return jwt.verify(token, authConfig.JWT_SECRET);
+  return verifyToken(token, 'access', authConfig.JWT_SECRET);
 }
 
 function verifyAccessTokenIgnoreExpiration(token) {
-  return jwt.verify(token, authConfig.JWT_SECRET, { ignoreExpiration: true });
+  return verifyToken(token, 'access', authConfig.JWT_SECRET, { ignoreExpiration: true });
 }
 
 function verifyRefreshToken(token) {
-  return jwt.verify(token, authConfig.JWT_SECRET_REFRESH);
+  return verifyToken(token, 'refresh', authConfig.JWT_SECRET_REFRESH);
 }
 
 function verifyRefreshTokenIgnoreExpiration(token) {
-  return jwt.verify(token, authConfig.JWT_SECRET_REFRESH, { ignoreExpiration: true });
+  return verifyToken(token, 'refresh', authConfig.JWT_SECRET_REFRESH, {
+    ignoreExpiration: true,
+  });
 }
 
 function verifyPasswordResetToken(token) {
-  const decoded = jwt.verify(token, authConfig.JWT_SECRET);
-  if (decoded.tokenType !== 'password_reset') {
-    throw new Error('Invalid token type');
-  }
-  return decoded;
+  return verifyToken(token, 'password_reset', authConfig.JWT_SECRET);
 }
 
 function comparePassword(plainPassword, hashedPassword) {

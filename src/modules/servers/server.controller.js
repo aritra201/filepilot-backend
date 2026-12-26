@@ -9,6 +9,17 @@ function handleError(res, err, fallback) {
       success: false,
       message: err.message,
       code: err.code || 'CONFLICT',
+      // Host-key trust flow (P1 #9): fingerprint for the user to confirm,
+      // or the expected/presented pair when a pinned key changed.
+      ...(err.hostKeyFingerprint
+        ? { hostKeyFingerprint: err.hostKeyFingerprint }
+        : {}),
+      ...(err.expectedHostKeyFingerprint
+        ? {
+            expectedHostKeyFingerprint: err.expectedHostKeyFingerprint,
+            presentedHostKeyFingerprint: err.presentedHostKeyFingerprint,
+          }
+        : {}),
     });
   }
   return error.internal(res, fallback, err);

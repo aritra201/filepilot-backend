@@ -1,4 +1,3 @@
-const { storageScanQueue } = require('../config/queue');
 const sshService = require('../modules/ssh/ssh.service');
 const { MNT_ROOT } = require('../common/common');
 const { storage_stats_cache } = require('../models/init-models');
@@ -11,26 +10,68 @@ const {
 } = require('../utils/dashboardHelper');
 const { listDirectory, isSftpDirectory } = require('../utils/sftpHelpers');
 const { createAppError } = require('../utils/pathValidator');
+const { assertCanonicalWithinMnt } = require('../utils/remotePathGuard');
 
-async function enqueueStorageScan(userId, savedServerId) {
+/**
+ * Storage scans run in-process (P1 #10).
+ *
+ * A scan needs the live SSH connection, which exists only in the API
+ * process's memory. The previous design enqueued BullMQ jobs for a
+ * standalone worker process, which by construction had an empty
+ * connection pool and failed every scan with NOT_CONNECTED. For this
+ * single-instance deployment the scan is scheduled in the API process
+ * instead, de-duplicated per user/server so repeated connects/refreshes
+ * do not stack up duplicate scans.
+ */
+const inFlightScans = new Map();
+
+function enqueueStorageScan(userId, savedServerId) {
   if (!sshService.isConnected(userId, savedServerId)) {
     throw createAppError('Server not connected', 409, 'NOT_CONNECTED');
   }
 
-  return storageScanQueue.add(
-    'storage-scan',
-    { userId, savedServerId },
-    { jobId: `scan-${savedServerId}-${Date.now()}` }
-  );
+  const key = `${userId}:${savedServerId}`;
+  const existing = inFlightScans.get(key);
+  if (existing) {
+    return existing;
+  }
+
+  const job = {
+    id: `scan-${savedServerId}-${Date.now()}`,
+    data: { userId, savedServerId },
+  };
+  job.promise = (async () => {
+    // Yield once so callers (connect/refresh) are not blocked by scan setup.
+    await new Promise((resolve) => setImmediate(resolve));
+    try {
+      return await runStorageScan(userId, savedServerId);
+    } catch (err) {
+      console.warn(
+        `Storage scan failed for server ${savedServerId}:`,
+        err.message
+      );
+      throw err;
+    } finally {
+      inFlightScans.delete(key);
+    }
+  })();
+  // Background failures are logged above; avoid unhandled rejections when
+  // nobody awaits the returned job.
+  job.promise.catch(() => {});
+
+  inFlightScans.set(key, job);
+  return job;
 }
 
 async function scanDevice(userId, savedServerId, devicePath) {
   const validatedDevice = normalizeAndValidatePath(devicePath);
+  const { sftp } = sshService.getConnection(userId, savedServerId);
+  // A symlinked device entry must not redirect df/find outside /mnt.
+  await assertCanonicalWithinMnt(sftp, validatedDevice);
   const df = await sshService.execDf(userId, savedServerId, validatedDevice);
   const filePaths = await sshService.execFindFiles(userId, savedServerId, validatedDevice);
 
   const breakdown = emptyCategoryBreakdown();
-  const { sftp } = sshService.getConnection(userId, savedServerId);
 
   for (const filePath of filePaths) {
     try {

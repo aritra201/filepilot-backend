@@ -51,7 +51,7 @@ router.post(
 
 router.post(
   '/upload',
-  fileController.multerUpload.array('files'),
+  ...fileController.uploadMiddleware,
   filesDto.uploadMeta,
   validateRequest,
   fileController.upload
@@ -59,7 +59,7 @@ router.post(
 
 router.post(
   '/upload-chunk',
-  fileController.multerUpload.single('chunk'),
+  ...fileController.uploadChunkMiddleware,
   filesDto.uploadChunkMeta,
   validateRequest,
   fileController.uploadChunk
