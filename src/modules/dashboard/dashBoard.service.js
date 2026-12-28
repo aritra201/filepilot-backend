@@ -33,30 +33,16 @@ async function refreshDashboard(userId, savedServerId) {
     throw createAppError('Server not connected', 409, 'NOT_CONNECTED');
   }
 
-  // Async scans run in-process in the API (they need the live SSH
-  // connection); there is no separate worker anymore (P1 #10).
-  const useAsyncQueue = process.env.STORAGE_SCAN_ASYNC === 'true';
-
-  if (useAsyncQueue) {
-    try {
-      const job = await jobsService.enqueueStorageScan(userId, savedServerId);
-      return {
-        savedServerId,
-        queued: true,
-        jobId: job.id,
-        message: 'Storage scan queued',
-      };
-    } catch (err) {
-      console.warn('Could not schedule storage scan, running inline:', err.message);
-    }
-  }
-
-  await jobsService.runStorageScan(userId, savedServerId);
+  // Scan runs in background: large drives take longer than the
+  // Cloudflare proxy timeout (~100s), so refresh returns cached stats
+  // immediately and clients poll GET dashboard for fresh scanned_at.
+  const job = jobsService.enqueueStorageScan(userId, savedServerId);
   const stats = await getDashboardStats(userId, savedServerId);
   return {
     ...stats,
-    queued: false,
-    message: 'Storage scan completed',
+    queued: true,
+    jobId: job.id,
+    message: 'Storage scan started',
   };
 }
 
