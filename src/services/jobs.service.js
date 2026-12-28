@@ -119,6 +119,15 @@ async function runStorageScan(userId, savedServerId) {
   const devices = await listDirectory(sftp, MNT_ROOT);
   const mountDirs = devices.filter((d) => d.type === 'directory');
 
+  // Prune cache rows for devices that are no longer mounted.
+  const { Op } = require('sequelize');
+  await storage_stats_cache.destroy({
+    where: {
+      saved_server_id: savedServerId,
+      device_path: { [Op.notIn]: mountDirs.map((d) => d.path) },
+    },
+  }).catch(() => {});
+
   const results = [];
   for (const device of mountDirs) {
     try {
