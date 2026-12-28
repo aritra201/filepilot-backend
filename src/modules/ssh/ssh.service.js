@@ -11,7 +11,7 @@ const { clearTailCache } = require('../../utils/videoTailCache');
 const EXEC_TEMPLATES = {
   DF: (escapedPath) => `df -B1 ${escapedPath} 2>/dev/null | tail -1`,
   DU: (escapedPath) => `du -sb ${escapedPath} 2>/dev/null | cut -f1`,
-  FIND_FILES: (escapedPath) => `find ${escapedPath} -type f 2>/dev/null`,
+  FIND_FILES: (escapedPath) => `find ${escapedPath} -type f -printf '%s\t%p\n' 2>/dev/null`,
   STAT_SIZE: (escapedPath) => `stat -c%s ${escapedPath} 2>/dev/null`,
 };
 
@@ -258,7 +258,12 @@ class SshConnectionManager {
     return String(output || '')
       .split('\n')
       .map((l) => l.trim())
-      .filter(Boolean);
+      .filter(Boolean)
+      .map((line) => {
+        const tab = line.indexOf('\t');
+        if (tab === -1) return { path: line, size: 0 };
+        return { path: line.slice(tab + 1), size: Number(line.slice(0, tab)) || 0 };
+      });
   }
 
   async getSessionMeta(userId, savedServerId) {

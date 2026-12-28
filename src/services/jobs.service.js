@@ -73,14 +73,12 @@ async function scanDevice(userId, savedServerId, devicePath) {
 
   const breakdown = emptyCategoryBreakdown();
 
-  for (const filePath of filePaths) {
+  for (const file of filePaths) {
     try {
+      const filePath = typeof file === 'string' ? file : file.path;
       normalizeAndValidatePath(filePath);
-      const stat = await sftp.stat(filePath);
-      if (!isSftpDirectory(stat)) {
-        const category = categorizeFilePath(filePath);
-        addToBreakdown(breakdown, category, stat.size || 0);
-      }
+      const category = categorizeFilePath(filePath);
+      addToBreakdown(breakdown, category, file.size || 0);
     } catch {
       /* skip inaccessible files */
     }
@@ -123,8 +121,12 @@ async function runStorageScan(userId, savedServerId) {
 
   const results = [];
   for (const device of mountDirs) {
-    const stat = await scanDevice(userId, savedServerId, device.path);
-    results.push(stat);
+    try {
+      const stat = await scanDevice(userId, savedServerId, device.path);
+      results.push(stat);
+    } catch (err) {
+      console.warn(`Storage scan failed for ${device.path}:`, err.message);
+    }
   }
 
   return results;
